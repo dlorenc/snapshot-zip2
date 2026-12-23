@@ -1,14 +1,16 @@
 //! Code related to `ZipArchive`
 
 use crate::compression::CompressionMethod;
+use crate::format::blocks::{FixedSizeBlock, ZipCentralEntryBlock};
+use crate::format::find_central_directory_end;
 use crate::read::config::Config;
-use crate::read::readers::{ZipFileReader, ZipFileSeekReader, make_crypto_reader, make_reader};
+use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
+use crate::read::zipfile::ZipFileEntry;
 use crate::read::{
     ArchiveOffset, CentralDirectoryInfo, RootDirFilter, ZipFile, ZipFileSeek, ZipReadOptions,
-    central_header_to_zip_file,
+    central_header_to_zip_file_inner,
 };
 use crate::result::{ZipError, ZipResult};
-use crate::spec;
 use crate::types::ZipFileData;
 use crate::unstable::path_to_string;
 use core::ops::Range;
@@ -32,12 +34,12 @@ pub struct ZipArchiveMetadata {
 
 #[derive(Debug)]
 pub(crate) struct SharedBuilder {
-    pub(crate) files: Vec<super::ZipFileData>,
+    pub(crate) files: Vec<(Box<[u8]>, ZipFileData)>,
     pub(super) offset: u64,
     pub(super) dir_start: u64,
     // This isn't yet used anywhere, but it is here for use cases in the future.
     #[allow(dead_code)]
-    pub(super) config: super::Config,
+    pub(super) config: Config,
 }
 
 impl SharedBuilder {
@@ -47,8 +49,8 @@ impl SharedBuilder {
         zip64_extensible_data_sector: Option<Box<[u8]>>,
     ) -> ZipArchiveMetadata {
         let mut index_map = IndexMap::with_capacity(self.files.len());
-        self.files.into_iter().for_each(|file| {
-            index_map.insert(file.file_name_raw.clone(), file);
+        self.files.into_iter().for_each(|(file_name_raw, file)| {
+            index_map.insert(file_name_raw, file);
         });
         ZipArchiveMetadata {
             files: index_map,
@@ -74,7 +76,8 @@ impl SharedBuilder {
 ///
 ///     for i in 0..zip.len() {
 ///         let mut file = zip.by_index(i)?;
-///         println!("Filename: {}", file.name());
+///         let name = file.name()?;
+///         println!("Filename: {}", name);
 ///         std::io::copy(&mut file, &mut std::io::stdout())?;
 ///     }
 ///
@@ -117,7 +120,7 @@ impl<R> ZipArchive<R> {
     pub fn decompressed_size(&self) -> Option<u128> {
         let mut total = 0u128;
         for file in self.shared.files.values() {
-            if file.using_data_descriptor {
+            if file.is_using_data_descriptor() {
                 return None;
             }
             total = total.checked_add(u128::from(file.uncompressed_size))?;
@@ -137,7 +140,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         loop {
             // Find the EOCD and possibly EOCD64 entries and determine the archive offset.
-            let cde = match spec::find_central_directory(
+            let cde = match find_central_directory_end(
                 reader,
                 config.archive_offset,
                 end_exclusive,
@@ -200,8 +203,18 @@ impl<R: Read + Seek> ZipArchive<R> {
         let mut files = Vec::with_capacity(file_capacity);
         reader.seek(SeekFrom::Start(dir_info.directory_start))?;
         for _ in 0..dir_info.number_of_files {
-            let file = central_header_to_zip_file(reader, dir_info)?;
-            files.push(file);
+            let central_header_start = reader.stream_position()?;
+
+            // Parse central header
+            let block = ZipCentralEntryBlock::parse(reader)?;
+
+            let (file, file_name_raw) = central_header_to_zip_file_inner(
+                reader,
+                dir_info.archive_offset,
+                central_header_start,
+                block,
+            )?;
+            files.push((file_name_raw.into(), file));
         }
 
         Ok(SharedBuilder {
@@ -231,9 +244,9 @@ impl<R: Read + Seek> ZipArchive<R> {
             .ok_or(ZipError::FileNotFound)?;
 
         let limit_reader = data.find_content(&mut self.reader)?;
-        match data.aes_mode {
+        match data.aes_settings() {
             None => Ok(None),
-            Some((aes_mode, _, _)) => {
+            Some((aes_mode, _)) => {
                 let (verification_value, salt) =
                     crate::aes::AesReader::new(limit_reader, aes_mode, data.compressed_size)
                         .get_verification_value_and_salt()?;
@@ -287,7 +300,7 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// let file_names = (0..archive.len())
     ///     .into_par_iter()
     ///     .map_init({
-    ///         let metadata = archive.metadata().clone();
+    ///         let metadata = archive.metadata();
     ///         move || {
     ///             let file = fs::File::open(FILE_NAME).unwrap();
     ///             unsafe { zip::ZipArchive::unsafe_new_with_metadata(file, metadata.clone()) }
@@ -315,7 +328,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         Ok(ZipArchive {
             reader,
-            shared: shared.into(),
+            shared: Arc::new(shared),
         })
     }
 
@@ -347,23 +360,17 @@ impl<R: Read + Seek> ZipArchive<R> {
         &self.shared.comment
     }
 
-    /// Get the ZIP64 comment of the zip archive, if it is ZIP64.
-    #[deprecated(
-        note = "Zip64 comment is not part of the zip specification - see https://github.com/zip-rs/zip2/pull/747"
-    )]
-    pub fn zip64_comment(&self) -> Option<&[u8]> {
-        // no-op since deprecated
-        None
-    }
-
     /// Get the ZIP64 extensible_data of the zip archive, if it is ZIP64.
     pub fn raw_zip64_extensible_data_sector(&self) -> Option<&[u8]> {
         self.shared.zip64_extensible_data_sector.as_deref()
     }
 
     /// Returns an iterator over all the file and directory names in this archive.
-    pub fn file_names(&self) -> impl Iterator<Item = &str> {
-        self.shared.files.values().map(|f| f.file_name.as_ref())
+    pub fn file_names(&self) -> impl Iterator<Item = ZipResult<Cow<'_, str>>> {
+        self.shared
+            .files
+            .iter()
+            .map(|(file_name_raw, data)| data.name(file_name_raw))
     }
 
     /// Returns Ok(true) if any compressed data in this archive belongs to more than one file. This
@@ -457,11 +464,11 @@ impl<R: Read + Seek> ZipArchive<R> {
 
     /// Get the name of a file entry, if it's present.
     #[inline(always)]
-    pub fn name_for_index(&self, index: usize) -> Option<&str> {
+    pub fn name_for_index(&self, index: usize) -> Option<ZipResult<Cow<'_, str>>> {
         self.shared
             .files
             .get_index(index)
-            .map(|(_, file)| file.file_name.as_ref())
+            .map(|(file_name_raw, zip_file_data)| zip_file_data.name(file_name_raw))
     }
 
     /// Search for a file entry by name and return a seekable object.
@@ -476,7 +483,7 @@ impl<R: Read + Seek> ZipArchive<R> {
             .files
             .get_index(index)
             .ok_or(ZipError::FileNotFound)
-            .and_then(move |(_, data)| {
+            .and_then(move |(file_name_raw, data)| {
                 let seek_reader = match data.compression_method {
                     CompressionMethod::Stored => {
                         ZipFileSeekReader::Raw(data.find_content_seek(reader)?)
@@ -488,6 +495,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                     }
                 };
                 Ok(ZipFileSeek {
+                    file_name_raw: Cow::Borrowed(file_name_raw),
                     reader: seek_reader,
                     data: Cow::Borrowed(data),
                 })
@@ -531,15 +539,29 @@ impl<R: Read + Seek> ZipArchive<R> {
         self.by_index_with_options(file_number, ZipReadOptions::new())
     }
 
+    /// Get a contained file by index
+    pub fn by_index_data(&self, file_number: usize) -> ZipResult<ZipFileEntry<'_>> {
+        let (file_name_raw, data) = self
+            .shared
+            .files
+            .get_index(file_number)
+            .ok_or(ZipError::FileNotFound)?;
+        Ok(ZipFileEntry {
+            file_name_raw: Cow::Borrowed(file_name_raw),
+            data: Cow::Borrowed(data),
+        })
+    }
+
     /// Get a contained file by index without decompressing it
     pub fn by_index_raw(&mut self, file_number: usize) -> ZipResult<ZipFile<'_, R>> {
         let reader = &mut self.reader;
-        let (_, data) = self
+        let (file_name_raw, data) = self
             .shared
             .files
             .get_index(file_number)
             .ok_or(ZipError::FileNotFound)?;
         Ok(ZipFile {
+            file_name_raw: Cow::Borrowed(file_name_raw),
             reader: ZipFileReader::Raw(data.find_content(reader)?),
             data: Cow::Borrowed(data),
         })
@@ -549,49 +571,19 @@ impl<R: Read + Seek> ZipArchive<R> {
     pub fn by_index_with_options(
         &mut self,
         file_number: usize,
-        mut options: ZipReadOptions<'_>,
+        options: ZipReadOptions<'_>,
     ) -> ZipResult<ZipFile<'_, R>> {
-        let (_, data) = self
+        let (file_name_raw, data) = self
             .shared
             .files
             .get_index(file_number)
             .ok_or(ZipError::FileNotFound)?;
-
-        if options.ignore_encryption_flag {
-            // Always use no password when we're ignoring the encryption flag.
-            options.password = None;
-        } else {
-            // Require and use the password only if the file is encrypted.
-            match (options.password, data.encrypted) {
-                (None, true) => {
-                    return Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED));
-                }
-                // Password supplied, but none needed! Discard.
-                (Some(_), false) => options.password = None,
-                _ => {}
-            }
-        }
         let limit_reader = data.find_content(&mut self.reader)?;
-
-        let crypto_reader =
-            make_crypto_reader(data, limit_reader, options.password, data.aes_mode)?;
-
-        let crc32 = if options.ignore_crc {
-            None
-        } else {
-            Some(data.crc32)
-        };
-
+        let reader = data.make_reader(limit_reader, options)?;
         Ok(ZipFile {
+            file_name_raw: Cow::Borrowed(file_name_raw),
             data: Cow::Borrowed(data),
-            reader: make_reader(
-                data.compression_method,
-                data.uncompressed_size,
-                crc32,
-                crypto_reader,
-                #[cfg(feature = "legacy-zip")]
-                data.flags,
-            )?,
+            reader,
         })
     }
 
@@ -603,19 +595,22 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// extracting archives that contain a single top-level directory that
     /// you want to "unwrap" and extract directly.
     ///
-    /// For a sensible default filter, you can use [`root_dir_common_filter`].
+    /// For a sensible default filter, you can use [`crate::read::root_dir_common_filter`].
     /// For a custom filter, see [`RootDirFilter`].
     pub fn root_dir(&self, filter: impl RootDirFilter) -> ZipResult<Option<PathBuf>> {
         let mut root_dir: Option<PathBuf> = None;
 
         for i in 0..self.len() {
-            let (_, file) = self
+            let (file_name_raw, file) = self
                 .shared
                 .files
                 .get_index(i)
                 .ok_or(ZipError::FileNotFound)?;
-
-            let path = match file.enclosed_name() {
+            let file_name = match file.name(file_name_raw) {
+                Ok(file_name) => file_name,
+                Err(_) => continue,
+            };
+            let path = match file.enclosed_name(&file_name) {
                 Some(path) => path,
                 None => return Ok(None),
             };
@@ -646,7 +641,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
             // If this entry is located at the root of the archive...
             if path.components().count() == 1 {
-                if file.is_dir() {
+                if file.is_dir(file_name_raw.as_ref()) {
                     // If it's a directory, it could be the root directory.
                     replace_root_dir!(path);
                 }
@@ -893,11 +888,12 @@ mod tests {
             // Attempt to read a small portion or all of each file to ensure it's accessible
             let mut buffer = Vec::new();
             file.read_to_end(&mut buffer).unwrap();
+            let file_name = file.name().unwrap();
             assert_eq!(
                 buffer.len(),
                 file.size() as usize,
                 "File size mismatch for {}",
-                file.name()
+                file_name
             );
         }
     }
@@ -919,7 +915,7 @@ mod tests {
             .by_index_with_options(0, ZipReadOptions::new().ignore_encryption_flag(true))
             .unwrap();
         let mut contents = String::new();
-        assert_eq!(file.name(), "plaintext.txt");
+        assert_eq!(file.name().unwrap(), "plaintext.txt");
 
         // The file claims it is encrypted, but it is not.
         assert!(file.encrypted());

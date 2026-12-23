@@ -1,10 +1,8 @@
 //! Code related to reader
 
-use crate::AesMode;
 use crate::compression::{CompressionMethod, Decompressor};
 use crate::crc32::Crc32Reader;
 use crate::result::{ZipError, ZipResult};
-use crate::types::AesVendorVersion;
 use crate::types::ZipFileData;
 use crate::zipcrypto::{ZipCryptoReader, ZipCryptoReaderValid, ZipCryptoValidator};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -74,7 +72,6 @@ pub(crate) enum CryptoReader<'a, R: Read + ?Sized> {
     #[cfg(feature = "aes-crypto")]
     Aes {
         reader: crate::aes::AesReaderValid<io::Take<&'a mut R>>,
-        vendor_version: AesVendorVersion,
     },
 }
 
@@ -84,12 +81,8 @@ impl<R: Read + ?Sized> core::fmt::Debug for CryptoReader<'_, R> {
             CryptoReader::Plaintext(_) => f.write_str("CryptoReader::Plaintext"),
             CryptoReader::ZipCrypto(_) => f.write_str("CryptoReader::ZipCrypto"),
             #[cfg(feature = "aes-crypto")]
-            CryptoReader::Aes { vendor_version, .. } => {
-                write!(
-                    f,
-                    "CryptoReader::Aes {{ vendor_version: {:?} }}",
-                    vendor_version
-                )
+            CryptoReader::Aes { .. } => {
+                write!(f, "CryptoReader::Aes",)
             }
         }
     }
@@ -133,24 +126,6 @@ impl<'a, R: Read + ?Sized> CryptoReader<'a, R> {
             #[cfg(feature = "aes-crypto")]
             CryptoReader::Aes { reader: r, .. } => r.into_inner(),
         }
-    }
-
-    /// Returns `true` if the data is encrypted using AE2.
-    #[cfg(feature = "aes-crypto")]
-    pub const fn is_ae2_encrypted(&self) -> bool {
-        matches!(
-            self,
-            CryptoReader::Aes {
-                vendor_version: AesVendorVersion::Ae2,
-                ..
-            }
-        )
-    }
-
-    /// `false` since the feature `aes-crypto` is not enabled
-    #[cfg(not(feature = "aes-crypto"))]
-    pub const fn is_ae2_encrypted(&self) -> bool {
-        false
     }
 }
 
@@ -224,7 +199,6 @@ pub(crate) fn make_crypto_reader<'a, R: Read + ?Sized>(
     data: &ZipFileData,
     reader: io::Take<&'a mut R>,
     password: Option<&[u8]>,
-    aes_info: Option<(AesMode, AesVendorVersion, CompressionMethod)>,
 ) -> ZipResult<CryptoReader<'a, R>> {
     #[allow(deprecated)]
     {
@@ -232,8 +206,7 @@ pub(crate) fn make_crypto_reader<'a, R: Read + ?Sized>(
             return Err(ZipError::CompressionMethodNotSupported(id));
         }
     }
-
-    let reader = match (password, aes_info) {
+    let reader = match (password, data.aes_settings()) {
         #[cfg(not(feature = "aes-crypto"))]
         (Some(_), Some(_)) => {
             return Err(ZipError::UnsupportedArchive(
@@ -241,13 +214,12 @@ pub(crate) fn make_crypto_reader<'a, R: Read + ?Sized>(
             ));
         }
         #[cfg(feature = "aes-crypto")]
-        (Some(password), Some((aes_mode, vendor_version, _))) => CryptoReader::Aes {
+        (Some(password), Some((aes_mode, _))) => CryptoReader::Aes {
             reader: crate::aes::AesReader::new(reader, aes_mode, data.compressed_size)
                 .validate(password)?,
-            vendor_version,
         },
         (Some(password), None) => {
-            let validator = if data.using_data_descriptor {
+            let validator = if data.is_using_data_descriptor() {
                 ZipCryptoValidator::InfoZipMsdosTime(
                     data.last_modified_time.map_or(0, |x| x.timepart()),
                 )
@@ -266,12 +238,16 @@ pub(crate) fn make_reader<R: Read + ?Sized>(
     compression_method: CompressionMethod,
     uncompressed_size: u64,
     crc32: Option<u32>,
+    aes_vendor_version: Option<crate::format::aes::AesVendorVersion>,
     reader: CryptoReader<'_, R>,
     #[cfg(feature = "legacy-zip")] flags: u16,
 ) -> ZipResult<ZipFileReader<'_, R>> {
     // enable the crc32 check when there is a crc32 and the content is not ae2_encrypted
     let (should_disable, crc32) = if let Some(data_crc32) = crc32 {
-        (reader.is_ae2_encrypted(), data_crc32)
+        (
+            aes_vendor_version.is_some_and(|v| v.is_ae2_encrypted()),
+            data_crc32,
+        )
     } else {
         (true, 0)
     };
@@ -294,4 +270,41 @@ pub(crate) fn make_reader<R: Read + ?Sized>(
         crc32,
         should_disable,
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn test_size_reader_enum() {
+        use super::Crc32Reader;
+        use super::CryptoReader;
+        use super::Decompressor;
+        use super::ZipFileReader;
+        use std::io::BufReader;
+        use std::io::Cursor;
+        use std::io::Take;
+        use std::mem::size_of;
+
+        type R = Cursor<Vec<u8>>;
+        let enum_size = size_of::<ZipFileReader<'_, R>>();
+        // Ensure the enum stays small to optimize memory usage, particularly for archives
+        // with many files where many instances may exist simultaneously
+        assert!(enum_size <= 32);
+
+        let raw_reader_size = size_of::<Take<&R>>();
+        let stored_reader_size = size_of::<Crc32Reader<CryptoReader<'_, R>>>();
+        let compressed_reader_size =
+            size_of::<Crc32Reader<Decompressor<BufReader<CryptoReader<'_, R>>>>>();
+        let box_size = size_of::<Box<R>>();
+        // eprintln!("enum {enum_size}");
+        // eprintln!("raw: {raw_reader_size}");
+        // eprintln!("stored: {stored_reader_size}");
+        // eprintln!("compressed_reader_size: {compressed_reader_size}");
+        // eprintln!("box: {box_size}");
+        assert!(box_size < enum_size);
+        assert!(raw_reader_size < enum_size);
+        assert!(stored_reader_size > enum_size); // That's why we wrap in a box
+        assert!(compressed_reader_size > enum_size); // That's why we wrap in a box
+    }
 }
