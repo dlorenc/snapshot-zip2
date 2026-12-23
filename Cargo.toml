@@ -32,7 +32,7 @@ crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, optional = true }
 hmac = { version = "0.13", optional = true, features = ["zeroize"] }
 indexmap = "2"
-jiff = { version = "^0.2.4", optional = true }
+jiff = { version = "^1.1.1", optional = true }
 memchr = "2.7"
 nt-time = { version = "0.13", default-features = false, optional = true }
 ppmd-rust = { version = "1.4", optional = true }
